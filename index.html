@@ -759,7 +759,8 @@ const me=()=>({uid,name,ready:false});
 async function take(i){const r=R('slots/'+i);await r.set(me());r.onDisconnect().remove()}
 async function sit(team){for(let i=team*3;i<team*3+3;i++){if(room&&room.slots&&room.slots[i])continue;try{await take(i);return i}catch(e){}}return -1}
 function watch(){R().on('value',s=>{room=s.val();if(!room||room.meta.closed)return leave('Sala encerrada.');if(room.banned&&room.banned[uid])return leave('Você foi removido da sala.');
- const i=Object.keys(room.slots||{}).find(k=>room.slots[k].uid==uid);if(i!==undefined)slot=+i;draw()})}
+ const i=Object.keys(room.slots||{}).find(k=>room.slots[k].uid==uid);if(i!==undefined)slot=+i;
+ const st=room.meta.start;if(st&&st!==played&&i!==undefined){played=st;begin(st)}else if(!st&&M)finish('A partida terminou.');draw()})}
 function leave(m=''){if(code){R().off();if(slot>=0){R('slots/'+slot).onDisconnect().cancel();R('slots/'+slot).remove().catch(()=>{})}}code='';room=null;slot=-1;say(m)}
 async function create(pass){for(let n=0;n<5;n++){code=String(Math.floor(100000+Math.random()*900000));
   try{await R('meta').set({owner:uid,closed:false,locked:!!pass})}catch(e){continue}
@@ -771,8 +772,38 @@ async function join(c,pass){if(!/^\d{6}$/.test(c))return say('O código tem 6 n�
  try{await db.ref('keys/'+c+'/'+uid).set(pass||'-')}catch(e){return fail('Senha incorreta.')}
  room=data;slot=await sit(0);if(slot<0)slot=await sit(1);if(slot<0)return fail('Sala cheia.');msg='';watch()}
 async function move(team){const old=slot,n=await sit(team);if(n<0)return say('Essa equipe está cheia.');await R('slots/'+old).onDisconnect().cancel();await R('slots/'+old).remove();slot=n;draw()}
+
+/* ---------- partida ---------- */
+let M=null,played=0;
+function quit(){const c=code,own=room&&room.meta.owner==uid;if(M)stopMatch();leave();if(own)db.ref('rooms/'+c+'/meta/closed').set(true).catch(()=>{})}
+function begin(id){const team=slot<3?0:1;M={id,team,dmg:{},sent:0,over:false,t0:Date.now(),map:PROG.map,lv:LV};
+ box.style.display='none';touch('');PROG.map=0;applyHud();lobby=false;LV=1;audio();reset();
+ Object.assign(S,{en:[],left:0,host:[],drops:[],veh:null,phase:'pvp',kits:[1e9,1e9,1e9],msg:'Partida começou!',mt:3});
+ S.p.x=(team?36:4)+(slot%3)*2;ang=team?Math.PI:0;cam=Math.max(0,S.p.x-5);
+ $('login').style.display='none';$('lobby').style.display='none';for(const k of GAME)$(k).style.visibility='visible';paused=false}
+function stopMatch(){if(!M)return;PROG.map=M.map;LV=M.lv;M=null;openLobby();if(slot>=0&&code){R('slots/'+slot+'/s').remove().catch(()=>{});R('slots/'+slot+'/ready').set(false).catch(()=>{})}}
+function finish(text){stopMatch();msg=text;box.style.display='block';touch('auto');draw()}
+/* os outros jogadores desta partida */
+const others=()=>Object.entries((room&&room.slots)||{}).filter(([i,p])=>+i!==slot&&p.s&&p.s.m===M.id).map(([i,p])=>({...p.s,uid:p.uid,name:p.name,team:i<3?0:1}));
+const update0=window.update,draw0=window.draw;
+window.update=dt=>{if(!M||!S||S.phase!=='pvp')return update0(dt);const p=S.p,O=others();
+ const hp=Math.max(0,100-O.reduce((n,o)=>n+((o.dmg&&o.dmg[uid])||0),0));
+ if(hp<p.hp){sfx.hurt();shake=.25}p.hp=hp;
+ if(hp>0){update0(dt);p.hp=hp}else{p.flash=0;S.shots=[];S.mt-=dt;S.msg='Você caiu! Espere o fim.';S.mt=1}
+ for(const b of S.shots){const x0=b.x-b.vx*dt;const o=O.find(o=>o.team!==M.team&&o.hp>0&&o.x+.45>=Math.min(x0,b.x)&&o.x-.45<=Math.max(x0,b.x)&&b.y>=o.h-.1&&b.y<=o.h+(o.l?1.5:2.3));
+  if(o&&!b.done){b.done=1;M.dmg[o.uid]=(M.dmg[o.uid]||0)+Math.round(b.d*(b.y-o.h>=(o.l?.9:1.4)?1.6:1)*.7);sfx.hit();burst(o.x,b.y,'#f54',8)}}
+ S.shots=S.shots.filter(b=>!b.done);
+ if((M.sent-=dt)<=0){M.sent=.08;R('slots/'+slot+'/s').set({m:M.id,x:p.x,h:p.h,a:ang,w:p.walk,l:!!p.low,hp:p.hp,dmg:M.dmg,sh:S.shots.slice(-12).map(b=>[b.x,b.y])}).catch(()=>{})}
+ if(!M.over&&Date.now()-M.t0>3000){const all=Object.entries(room.slots||{}).map(([i,q])=>({team:i<3?0:1,hp:+i===slot?p.hp:q.s&&q.s.m===M.id?q.s.hp:0}));
+  const alive=t=>all.some(a=>a.team===t&&a.hp>0),mine=alive(M.team),foe=alive(1-M.team);
+  if(!mine||!foe){M.over=true;const r=mine?'🏆 Sua equipe venceu!':foe?'Sua equipe perdeu.':'Empate!',id=M.id;S.msg=r;S.mt=4;
+   setTimeout(()=>{if(!M||M.id!==id)return;const own=room&&room.meta.owner==uid;finish(r);if(own)R('meta/start').set(0)},3500)}}};
+window.draw=()=>{draw0();if(!M||lobby)return;if(S.mt>0&&M.over)txt(S.msg,W/2,H*.4,22);
+ for(const o of others()){if(o.hp>0){man(o.x,o.h,Math.cos(o.a)<0?-1:1,o.team===M.team?4:2,o.w,o.l);txt(o.name+'  '+o.hp,X(o.x),Y(o.h+2.7),13)}
+  x.fillStyle='#ffe27a';for(const[a,b]of o.sh||[]){x.beginPath();x.arc(X(a),Y(b),U*.09,0,7);x.fill()}}};
+setInterval(()=>{if(M&&lobby){quit()}},500);
 function draw(){if(box.style.display!='block')return;box.textContent='';const add=(...a)=>box.append(el('div',{},...a));
- add(btn('Voltar ao jogo',()=>{if(code)leave();box.style.display='none';touch('')}));if(msg)add(msg);if(!uid)return;
+ add(btn('Voltar ao jogo',()=>{if(code)quit();box.style.display='none';touch('')}));if(msg)add(msg);if(!uid)return;
  if(!name){const n=inp('Seu nome',15,PROG.nome||'');add('Escolha seu nome de jogador',el('br'),n,btn('Salvar',()=>claim(n.value)));return}
  if(!code){const p=inp('Senha (opcional)',20),c=inp('Código da sala',6),q=inp('Senha da sala',20);add('Jogador: '+name);add(p,btn('CRIAR SALA',()=>create(p.value)));add(c,q,btn('ENTRAR EM SALA',()=>join(c.value,q.value)));return}
  if(!room)return;const owner=room.meta.owner==uid,S=room.slots||{};add('Sala '+code+(room.meta.locked?' (com senha)':''));
@@ -781,7 +812,10 @@ function draw(){if(box.style.display!='block')return;box.textContent='';const ad
   if(lead==uid){const n=inp('Nome da equipe',15,tn);d.append(n,btn('Mudar nome',()=>n.value.trim()?R('teams/'+t).set(n.value.trim()):say('O nome não pode ficar vazio.')))}
   if(Math.floor(slot/3)!=t)d.append(btn('Entrar nesta equipe',()=>move(t)));box.append(d)});
  if(slot>=0&&S[slot])add(btn(S[slot].ready?'Cancelar pronto':'PRONTO',()=>R('slots/'+slot+'/ready').set(!S[slot].ready)));
- add(btn('Sair da sala',()=>leave()),...(owner?[btn('Encerrar sala',()=>R('meta/closed').set(true))]:[]))}
+ if(owner){const L=Object.values(S),why=!(S[0]||S[1]||S[2])||!(S[3]||S[4]||S[5])?'Precisa de pelo menos 1 jogador em cada equipe.':L.some(p=>p.uid!=uid&&!p.ready)?'Esperando todos tocarem em PRONTO.':'';
+  const b=btn('COMEÇAR PARTIDA',()=>R('meta/start').set(Date.now()));b.disabled=!!why;b.style.cssText=why?'opacity:.45':'background:#f2a81d';add(b);if(why)add(why)}
+ else add('O dono da sala começa a partida.');
+ add(btn('Sair da sala',()=>quit()))}
 })();
 </script>
 <script>
